@@ -370,8 +370,15 @@ class DataGenerator_SolarDynamo_SDDE_MLP(DataGenerator_SolarDynamo_SDDE_ENCA):
 
     simulation_backend = "sdde_model_sddeproblem_em_noisegrid_v2"
 
-    def __init__(self, *args, infer_phase=False, phi_lims=(0.0, 2.0 * np.pi), **kwargs):
+    def __init__(self, *args, infer_phase=False, phi_lims=(0.0, 2.0 * np.pi),
+                 batch_noise_mode="legacy", noise_seed=1823, **kwargs):
         super().__init__(*args, **kwargs)
+        if batch_noise_mode not in {"legacy", "fast"}:
+            raise ValueError("batch_noise_mode must be 'legacy' or 'fast'.")
+        self.batch_noise_mode = batch_noise_mode
+        # A separate stream keeps nuisance noise independent of parameter draws.
+        # Opt-in: fast mode preserves the distribution, not legacy seeded draws.
+        self.noise_rng = np.random.default_rng(noise_seed)
         if not isinstance(infer_phase, bool):
             raise ValueError("infer_phase must be a boolean.")
         if infer_phase and self.model != "jupiter":
@@ -429,23 +436,7 @@ class DataGenerator_SolarDynamo_SDDE_MLP(DataGenerator_SolarDynamo_SDDE_ENCA):
         if abs(n_increments * self.dt - Tsim) > 1e-9:
             raise ValueError(f"Tsim ({Tsim}) must be divisible by dt ({self.dt}).")
 
-        parameter_rows = []
-        simulator_rows = []
-        noise_rows = []
-        for _ in range(batch_size):
-            theta = self._sample_theta()
-            eps_dt = self.prng.normal(0.0, 1.0, size=n_increments).astype(np.float32)
-            noise_rows.append(eps_dt)
-            if self.model == "jupiter":
-                phase = float(self.prng.uniform(*self.phi_lims))
-                simulator_rows.append(theta + (phase,))
-                parameter_rows.append(theta + (phase,) if self.infer_phase else theta)
-            else:
-                simulator_rows.append(theta)
-                parameter_rows.append(theta)
-
-        simulator_batch = np.asarray(simulator_rows, dtype=np.float64)
-        eps_batch = np.stack(noise_rows, axis=0)
+        simulator_batch, parameter_rows, eps_batch = self._prepare_batch_inputs(batch_size, n_increments)
         simulate_batch = (
             sn_from_noise_batch_jupiter
             if self.model == "jupiter"
@@ -479,6 +470,42 @@ class DataGenerator_SolarDynamo_SDDE_MLP(DataGenerator_SolarDynamo_SDDE_ENCA):
         if self.num_noise_channels > 1:
             noise = np.repeat(noise, self.num_noise_channels, axis=2)
         return y_batch[..., np.newaxis], params, noise.astype(np.float32, copy=False)
+
+    def _prepare_batch_inputs(self, batch_size, n_increments):
+        """Construct inputs; fast mode avoids stacking and the full Float64 copy.
+
+        Both paths supply Float32-valued increments to the Float64 solver.
+        Fast mode stores them directly in its final Float64 input buffer, using
+        one reusable Float32 row for Gaussian draws. Decoder noise is selected
+        from that same buffer by sample_batch, without resampling.
+        """
+        parameter_rows = []
+        simulator_rows = []
+        noise_rows = []
+        fast = self.batch_noise_mode == "fast"
+        if fast:
+            eps_batch = np.empty((batch_size, n_increments), dtype=np.float64)
+            noise_row = np.empty(n_increments, dtype=np.float32)
+        for row_index in range(batch_size):
+            theta = self._sample_theta()
+            if fast:
+                self.noise_rng.standard_normal(dtype=np.float32, out=noise_row)
+                eps_batch[row_index] = noise_row
+            else:
+                eps_dt = self.prng.normal(0.0, 1.0, size=n_increments).astype(np.float32)
+                noise_rows.append(eps_dt)
+            if self.model == "jupiter":
+                phase = float(self.prng.uniform(*self.phi_lims))
+                simulator_rows.append(theta + (phase,))
+                parameter_rows.append(theta + (phase,) if self.infer_phase else theta)
+            else:
+                simulator_rows.append(theta)
+                parameter_rows.append(theta)
+
+        simulator_batch = np.asarray(simulator_rows, dtype=np.float64)
+        if not fast:
+            eps_batch = np.stack(noise_rows, axis=0)
+        return simulator_batch, parameter_rows, eps_batch
 
     def __iter__(self):
         try:

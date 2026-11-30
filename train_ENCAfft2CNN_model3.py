@@ -364,6 +364,8 @@ class ExpSetup:
         self.dt = float(os.environ.get("SDDE_DT", "0.1"))
         if not np.isfinite(self.dt) or self.dt <= 0:
             raise ValueError("SDDE_DT must be finite and positive.")
+        self.batch_noise_mode = os.environ.get("SDDE_BATCH_NOISE_MODE", "legacy")
+        self.noise_seed = 1823
         self.saveat = 1.0
         self.jupiter_period = 11.86
 
@@ -439,6 +441,8 @@ def main():
         model=args.model,
         infer_phase=args.infer_phase,
         jupiter_period=args.jupiter_period,
+        batch_noise_mode=args.batch_noise_mode,
+        noise_seed=args.noise_seed,
     )
 
     def next_batch_from_generator(gen, batch_size):
@@ -596,6 +600,8 @@ def main():
     ##################################################################################################
     # Restore a previously interrupted training session (if exists)
     if save_manager.latest_checkpoint:
+        if getattr(hp_manager.args, "batch_noise_mode", "legacy") != args.batch_noise_mode:
+            raise RuntimeError("Start a fresh run when changing batch_noise_mode.")
         validate_fft2_checkpoint(hp_manager.args)
         saved_model = (
             getattr(hp_manager.args, "model", None)
@@ -758,6 +764,7 @@ def main():
         timings = np.asarray(timings)
         report = dict(
             dt=args.dt, latent_dimensions=args.ndims_latent, batch_size=args.batch_size,
+            batch_noise_mode=args.batch_noise_mode,
             measured_steps=benchmark_steps, excluded_warmup_steps=warmup_steps+1,
             model=args.model, loss_mode=args.loss_mode, tensorflow_version=tf.__version__,
             devices=[device.name for device in tf.config.list_physical_devices()],
